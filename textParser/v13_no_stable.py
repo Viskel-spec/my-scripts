@@ -1,0 +1,363 @@
+import os
+import re
+import time
+import logging
+import requests
+import pandas as pd
+import concurrent.futures
+import threading
+from bs4 import BeautifulSoup
+
+# ===== Selenium =====
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.firefox.service import Service
+from selenium.webdriver.firefox.options import Options
+
+###############################################################################
+# Глобальные настройки
+###############################################################################
+
+BASE_SAVE_DIR = r"C:\Users\DIAS.MURATOV\Desktop\img_test"
+LOG_FILE = os.path.join(BASE_SAVE_DIR, "mango_parse_errors.log")
+
+SESSION = requests.Session()
+SESSION.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:91.0) Gecko/20100101 Firefox/91.0"
+})
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+# Семафор для ограничения 7 потоков Selenium
+SELENIUM_SEMAPHORE = threading.Semaphore(7)
+
+def log_parse_error(message: str):
+    os.makedirs(BASE_SAVE_DIR, exist_ok=True)
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(message + "\n")
+
+###############################################################################
+# Парсинг габаритов
+###############################################################################
+
+def parse_dimensions(description: str):
+    """
+    Ищем "число x число x число cm (Длина x Высота x Ширина)" (опционально).
+    Возвращаем (depth, width, height, raw_dimensions).
+    """
+    pattern = r"(\d+\.?\d*)\s*x\s*(\d+\.?\d*)\s*x\s*(\d+\.?\d*)\s*cm(?:\s*\(Длина x Высота x Ширина\))?"
+    match = re.search(pattern, description)
+    if match:
+        depth = float(match.group(1))
+        width = float(match.group(2))
+        height = float(match.group(3))
+        raw_dimensions = match.group(0).strip()
+        return depth, width, height, raw_dimensions
+    return None, None, None, None
+
+###############################################################################
+# "Пошив:"
+###############################################################################
+
+def parse_country_only_poshiv(text: str):
+    """
+    Если 'Пошив: Китай\"' => 'Китай'
+    Если нет 'Пошив:', => 'Страна производства не найдена'
+    """
+    if not text:
+        return "Страна производства не найдена"
+    lower = text.lower()
+    if "пошив:" in lower:
+        splitted = lower.split("пошив:", 1)[1]
+        cleaned = splitted.replace("\\", "").replace('"', '').strip()
+        return cleaned.capitalize()
+    return "Страна производства не найдена"
+
+###############################################################################
+# Состав и Страна в "JSON-подобном" тексте
+###############################################################################
+
+def parse_composition_and_country(html_text: str):
+    """
+    1) Заменяем '\\"' -> '"', чтобы "finish\":\"Бангладеш" стало "finish":"Бангладеш".
+    2) Ищем "compositions":[ "Composition: ..." ]
+       fallback "Composition:\s*..."
+    3) Ищем "Пошив:\s*(...)"
+    """
+    # Снимем экранированные кавычки
+    clean = html_text.replace('\\"', '"')
+
+    composition = "Состав не найден"
+    poshiv_result = "Страна производства не найдена"
+
+    # 1) compositions":[ ...
+    comp_array = re.search(r'"compositions"\s*:\s*\[\s*(.*?)\]', clean, flags=re.DOTALL)
+    if comp_array:
+        contents = comp_array.group(1)
+        strings = re.findall(r'"([^"]*)"', contents)
+        for s in strings:
+            if s.lower().startswith("composition:"):
+                raw_comp = s[len("composition:"):].strip()
+                composition = raw_comp
+                break
+
+    # fallback
+    if composition == "Состав не найден":
+        alt_match = re.search(r"Composition:\s*([\w\s,%]+)", clean, flags=re.IGNORECASE)
+        if alt_match:
+            composition = alt_match.group(1).strip()
+
+    # 2) Пошив
+    pmatch = re.search(r"Пошив:\s*([^\"]+)", clean, flags=re.IGNORECASE)
+    if pmatch:
+        raw_poshiv = pmatch.group(0)  # "Пошив: Китай\""
+        poshiv_result = parse_country_only_poshiv(raw_poshiv)
+
+    return composition, poshiv_result
+
+###############################################################################
+# 1) parse_without_selenium
+###############################################################################
+
+def parse_without_selenium(product_id: str):
+    """
+    Короткий URL: https://shop.mango.com/kz/ru/p/{product_id}
+    1) Ищем h1 -> Название
+    2) div#truncate-text -> 2 <p>: первый = описание, второй = габариты
+    3) parse_composition_and_country(html_text)
+    Если нет названия и описания => return None => fallback Selenium
+    """
+    url = f"https://shop.mango.com/kz/ru/p/{product_id}"
+    logging.info(f"[{product_id}] short_url: {url}")
+
+    try:
+        resp = SESSION.get(url, timeout=15)
+        resp.raise_for_status()
+        html_text = resp.text
+
+        # Сохраняем debug
+        debug_path = os.path.join(BASE_SAVE_DIR, f"debug_{product_id}.html")
+        with open(debug_path, "w", encoding="utf-8") as f:
+            f.write(html_text)
+
+        soup = BeautifulSoup(html_text, "html.parser")
+
+        h1 = soup.find("h1")
+        product_name = h1.get_text(strip=True) if h1 else "Название не найдено"
+
+        description_text = "Описание не найдено"
+        depth = width = height = None
+        raw_dimensions = None
+
+        trunc_div = soup.find("div", id="truncate-text")
+        if trunc_div:
+            p_list = trunc_div.find_all("p", recursive=False)
+            if len(p_list) > 0:
+                description_text = p_list[0].get_text(strip=True)
+            if len(p_list) > 1:
+                d, w, h_, raw_ = parse_dimensions(p_list[1].get_text(strip=True))
+                if d is not None:
+                    depth, width, height, raw_dimensions = d, w, h_, raw_
+
+        if product_name == "Название не найдено" and description_text == "Описание не найдено":
+            logging.info(f"[{product_id}] (requests) нет названия/описания => fallback Selenium.")
+            return None
+
+        comp_text, poshiv_val = parse_composition_and_country(html_text)
+
+        # Если страна не найдена => debug_nocountry
+        if poshiv_val == "Страна производства не найдена":
+            nocountry_path = os.path.join(BASE_SAVE_DIR, f"debug_nocountry_{product_id}.html")
+            with open(nocountry_path, "w", encoding="utf-8") as f:
+                f.write(html_text)
+            logging.info(f"[{product_id}] Страна не найдена => {nocountry_path}")
+
+        return {
+            "Артикул": product_id,
+            "Название товара": product_name,
+            "Описание товара": description_text,
+            "Состав": comp_text,
+            "Страна производства": poshiv_val,
+            "Глубина": depth,
+            "Ширина": width,
+            "Высота": height,
+            "Габариты": raw_dimensions if raw_dimensions else None
+        }
+
+    except Exception as e:
+        logging.error(f"[{product_id}] short_url ошибка: {e}")
+        return None
+
+###############################################################################
+# 2) parse_with_selenium
+###############################################################################
+
+def scroll_down(driver):
+    scroll_pause_time = 2
+    scroll_attempts = 5
+    for _ in range(scroll_attempts):
+        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        time.sleep(scroll_pause_time)
+
+def parse_from_html(html_text: str, old_product_id: str):
+    """
+    Парсим h1, описание (div#truncate-text), габариты (parse_dimensions).
+    + parse_composition_and_country(…).
+    Если страна не найдена -> debug_nocountry_{old_product_id}.html
+    """
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    h1 = soup.find("h1")
+    product_name = h1.get_text(strip=True) if h1 else "Название не найдено"
+
+    description_text = "Описание не найдено"
+    depth = width = height = None
+    raw_dimensions = None
+
+    div_trunc = soup.find("div", id="truncate-text")
+    if div_trunc:
+        p_list = div_trunc.find_all("p", recursive=False)
+        if len(p_list) > 0:
+            description_text = p_list[0].get_text(strip=True)
+        if len(p_list) > 1:
+            d, w, h_, raw_ = parse_dimensions(p_list[1].get_text(strip=True))
+            if d is not None:
+                depth, width, height, raw_dimensions = d, w, h_, raw_
+
+    comp_text, poshiv_val = parse_composition_and_country(html_text)
+
+    if poshiv_val == "Страна производства не найдена":
+        nocountry_path = os.path.join(BASE_SAVE_DIR, f"debug_nocountry_{old_product_id}.html")
+        with open(nocountry_path, "w", encoding="utf-8") as f:
+            f.write(html_text)
+        logging.info(f"[{old_product_id}] Страна не найдена => {nocountry_path}")
+
+    return {
+        "Артикул": old_product_id,
+        "Название товара": product_name,
+        "Описание товара": description_text,
+        "Состав": comp_text,
+        "Страна производства": poshiv_val,
+        "Глубина": depth,
+        "Ширина": width,
+        "Высота": height,
+        "Габариты": raw_dimensions if raw_dimensions else None
+    }
+
+def parse_with_selenium(old_product_id: str):
+    """
+    1) Открываем search?kw={old_product_id}.
+    2) Ищем a[href*='/p/'], кликаем -> driver.get(...)
+    3) Берём page_source -> parse_from_html(...).
+    """
+    search_url = f"https://shop.mango.com/kz/search?kw={old_product_id}&origin=written&brand=false&subbrand=false"
+    logging.info(f"[{old_product_id}] Selenium URL: {search_url}")
+
+    with SELENIUM_SEMAPHORE:
+        driver_path = r"C:\Windows\geckodriver.exe"
+        service = Service(driver_path)
+        options = Options()
+        # options.headless = True
+
+        driver = webdriver.Firefox(service=service, options=options)
+        driver.implicitly_wait(10)
+        try:
+            driver.get(search_url)
+            scroll_down(driver)
+
+            try:
+                link_el = driver.find_element(By.CSS_SELECTOR, "a[href*='/p/']")
+            except:
+                logging.info(f"[{old_product_id}] Selenium: не нашли <a href*='/p/'].")
+                return None
+
+            href = link_el.get_attribute("href")
+            logging.info(f"[{old_product_id}] Selenium: переходим по {href}")
+            driver.get(href)
+            time.sleep(3)
+
+            html_text = driver.page_source
+            data = parse_from_html(html_text, old_product_id)
+
+            if data["Название товара"] == "Название не найдено" and data["Описание товара"] == "Описание не найдено":
+                logging.info(f"[{old_product_id}] Selenium: ничего не нашли (после перехода).")
+                return None
+            else:
+                logging.info(f"[{old_product_id}] Selenium: данные извлечены (через переход).")
+                return data
+
+        except Exception as e:
+            logging.error(f"[{old_product_id}] Selenium ошибка: {e}")
+            return None
+        finally:
+            driver.quit()
+
+###############################################################################
+# 3) Pipeline parse_one_item
+###############################################################################
+
+def parse_one_item(product_id: str):
+    data = parse_without_selenium(product_id)
+    if data is not None:
+        return data
+
+    data2 = parse_with_selenium(product_id)
+    return data2
+
+###############################################################################
+# 4) Основная функция
+###############################################################################
+
+def main():
+    product_ids = [
+        "87930599",
+        "87870600",
+        "87900441",
+        "87950600",
+        # ... любые
+    ]
+
+    results = []
+    # Многопоточность на 10 потоков
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+        fut_map = {executor.submit(parse_one_item, pid): pid for pid in product_ids}
+        for fut in concurrent.futures.as_completed(fut_map):
+            pid = fut_map[fut]
+            try:
+                res = fut.result()
+                if res:
+                    results.append(res)
+                else:
+                    logging.info(f"[{pid}] Нет данных ни без Selenium, ни c Selenium.")
+                    log_parse_error(f"[{pid}] Все способы не дали результата.")
+            except Exception as e:
+                logging.error(f"[{pid}] Ошибка в потоке: {e}")
+
+    if results:
+        df = pd.DataFrame(results, columns=[
+            "Артикул",
+            "Название товара",
+            "Описание товара",
+            "Состав",
+            "Страна производства",
+            "Глубина",
+            "Ширина",
+            "Высота",
+            "Габариты",
+        ])
+        excel_path = os.path.join(BASE_SAVE_DIR, "объединенные_данные.xlsx")
+        df.to_excel(excel_path, index=False)
+        print(f"Данные сохранены в: {excel_path}")
+    else:
+        print("Нет данных для сохранения.")
+
+    print("Готово!")
+
+
+if __name__ == "__main__":
+    main()
